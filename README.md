@@ -1,147 +1,108 @@
-# Claude on the Go
+# Claude On The Go
 
-Approve or deny Claude Code tool calls from your phone via WhatsApp.
+Remote Claude Code interface via Telegram and WhatsApp. Send prompts from your phone, get Claude's full-powered responses back — with file access, command execution, and session continuity.
 
-This is a zero-dependency Node.js hook for [Claude Code](https://docs.anthropic.com/en/docs/claude-code) that sends WhatsApp messages through Twilio whenever Claude wants to run a command, write a file, or edit code — and waits for your reply before proceeding.
-
-## How it works
+## Architecture
 
 ```
-Claude Code wants to run `rm -rf node_modules`
+Phone (Telegram/WhatsApp)
         │
         ▼
-  Hook fires (PreToolUse)
+  Messaging API  ◄── Daemon polls for new messages
         │
         ▼
-  Is .remote file present?
-   ┌────┴────┐
-   No       Yes
-   │         │
-   ▼         ▼
- Normal    Send WhatsApp message:
- terminal  "Claude wants to use Bash: rm -rf node_modules"
- prompt    "Reply 1 to Allow, 2 to Deny"
-              │
-              ▼
-         Poll Twilio API for your reply
-              │
-         ┌────┴────┐
-         1         2
-         │         │
-         ▼         ▼
-       Allow     Deny
+  telegram-daemon.mjs / whatsapp-daemon.mjs
+        │
+        ▼
+  claude -p "<prompt>" --resume <session> --output-format json --dangerously-skip-permissions
+        │
+        ▼
+  Parse JSON response → extract result text
+        │
+        ▼
+  Send back via Messaging API → Phone
 ```
 
-1. Claude Code triggers a **PreToolUse** hook before executing `Bash`, `Write`, or `Edit` tools
-2. The hook checks if a `.remote` file exists (your toggle for remote mode)
-3. If remote mode is on, it sends you a WhatsApp message describing what Claude wants to do
-4. You reply **1** (Allow) or **2** (Deny) from your phone
-5. The hook returns your decision to Claude Code, which proceeds or stops accordingly
-6. If you don't reply within 4.5 minutes, it falls back to the normal terminal prompt
+### Telegram Flow (Recommended)
 
-It also supports **one-way notifications** — Claude Code events like "task complete" or "input needed" are forwarded to WhatsApp so you know when to check back.
+1. **Polling**: Daemon uses Telegram Bot API `getUpdates` with 30s long polling — efficient, no wasted requests
+2. **Auth**: Messages filtered by `TELEGRAM_CHAT_ID` (auto-detected on first message if not set)
+3. **Dispatch**: Each message spawned as `bash -c 'claude -p ...'` with `CLAUDECODE` env var removed to avoid nested-session errors
+4. **Session**: `--resume <session_id>` maintains conversation context across messages; `/new` resets
+5. **Response**: Output parsed from JSON (`result` field), chunked at 4000 chars (Telegram limit: 4096) at paragraph/line/space boundaries with `[1/N]` prefixes
+6. **Queue**: While Claude is processing, new messages are queued with a "Queued" indicator sent back
+
+### WhatsApp Flow (Twilio)
+
+Same architecture but uses Twilio REST API with 3s interval polling. Subject to Twilio sandbox daily message limits (50/day on free tier).
+
+## Files
+
+| File | Description |
+|------|-------------|
+| `telegram-daemon.mjs` | Telegram bot daemon (recommended) — zero dependencies |
+| `whatsapp-daemon.mjs` | WhatsApp daemon via Twilio — zero dependencies |
+| `whatsapp-notify.mjs` | WhatsApp hook for Claude Code notifications & two-way approvals |
+| `.env` | Credentials (git-ignored) |
+| `.remote` | Presence file — enables WhatsApp two-way approval mode |
+| `.gitignore` | Ignores `.env`, `.remote`, `daemon.log` |
 
 ## Setup
 
-### 1. Twilio WhatsApp Sandbox
+### Telegram (Free, No Limits)
 
-1. Create a free [Twilio account](https://www.twilio.com/try-twilio)
-2. Go to **Messaging > Try it out > Send a WhatsApp message**
-3. Follow the instructions to join the sandbox (send the join code from your phone)
-4. Note your **Account SID**, **Auth Token**, and the sandbox phone number
+1. Message [@BotFather](https://t.me/BotFather) on Telegram → `/newbot`
+2. Copy the bot token
+3. Add to `.env`:
+   ```
+   TELEGRAM_BOT_TOKEN=<your-bot-token>
+   TELEGRAM_CHAT_ID=<your-chat-id>   # optional, auto-detected on first message
+   ```
+4. Start: `node telegram-daemon.mjs`
 
-### 2. Install the hook
+### WhatsApp (Twilio)
 
-Copy `whatsapp-notify.mjs` somewhere on your machine (e.g. `~/.claude/hooks/`):
+1. Create a [Twilio](https://www.twilio.com) account
+2. Set up WhatsApp sandbox
+3. Add to `.env`:
+   ```
+   TWILIO_ACCOUNT_SID=<sid>
+   TWILIO_AUTH_TOKEN=<token>
+   TWILIO_WHATSAPP_FROM=whatsapp:+14155238886
+   WHATSAPP_TO=whatsapp:+<your-number>
+   ```
+4. Start: `node whatsapp-daemon.mjs`
 
-```bash
-mkdir -p ~/.claude/hooks
-cp whatsapp-notify.mjs ~/.claude/hooks/
-```
+## Commands
 
-### 3. Configure credentials
+| Command | Action |
+|---------|--------|
+| `/new` | Start a fresh conversation (clear session) |
+| `/status` | Show uptime, session ID, CWD, message count |
+| `/cd <path>` | Change Claude's working directory |
+| `/resume <id>` | Resume a specific Claude session |
+| `/stop` | Gracefully shut down the daemon |
+| `/help` | List available commands |
 
-Create a `.env` file next to the script:
+Any other message is sent directly to Claude as a prompt.
 
-```bash
-cp .env.example ~/.claude/hooks/.env
-```
-
-Edit it with your Twilio credentials and WhatsApp number:
-
-```
-TWILIO_ACCOUNT_SID=ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-TWILIO_AUTH_TOKEN=your_auth_token_here
-TWILIO_WHATSAPP_FROM=whatsapp:+14155238886
-WHATSAPP_TO=whatsapp:+1234567890
-```
-
-### 4. Register the hooks in Claude Code settings
-
-Add the following to `~/.claude/settings.json`:
-
-```json
-{
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node ~/.claude/hooks/whatsapp-notify.mjs",
-            "timeout": 300000
-          }
-        ]
-      }
-    ],
-    "Notification": [
-      {
-        "matcher": "",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node ~/.claude/hooks/whatsapp-notify.mjs",
-            "timeout": 15000
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-### 5. Enable remote mode
-
-Create the toggle file to activate two-way WhatsApp approval:
+## Running
 
 ```bash
-touch ~/.claude/hooks/.remote
+# Foreground
+node telegram-daemon.mjs
+
+# Background with log
+nohup node telegram-daemon.mjs > daemon.log 2>&1 &
+
+# Stop: Ctrl+C, kill, or send /stop via Telegram
 ```
 
-Delete it to go back to normal terminal prompts:
+## Key Design Decisions
 
-```bash
-rm ~/.claude/hooks/.remote
-```
-
-## Usage
-
-With remote mode enabled, you can leave Claude Code running unattended. Every time it needs to execute a tool, you'll get a WhatsApp message like:
-
-> **Claude wants to use Bash**
->
-> ```
-> npm install express
-> ```
->
-> Reply **1** to Allow, **2** to Deny
-
-Reply from your phone and Claude continues working.
-
-## Limitations
-
-- Uses the Twilio WhatsApp Sandbox (free tier) — production use requires a Twilio-approved WhatsApp sender
-- Polling interval is 3 seconds; there may be a slight delay between your reply and Claude proceeding
-- Only `Bash`, `Write`, and `Edit` tools require approval — other tools (Read, Glob, Grep, etc.) are auto-allowed
-- The sandbox auto-replies with a default message to your responses — this is cosmetic and doesn't affect functionality
+- **Zero dependencies**: Pure Node.js — `node:https`, `node:fs`, `node:child_process` only
+- **Full tool access**: `--dangerously-skip-permissions` gives Claude unrestricted file/command access
+- **Session continuity**: `--resume` maintains context across messages; `/new` resets
+- **One-at-a-time**: Messages queue while Claude processes to avoid race conditions
+- **Windows compatible**: Uses `bash -c` for spawning to handle env var isolation on Windows
+- **Startup conflict recovery**: Calls `deleteWebhook` on startup to clear orphan long-poll connections
