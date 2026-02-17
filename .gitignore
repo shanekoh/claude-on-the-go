@@ -1,3 +1,5 @@
 .env
 .remote
 daemon.log
+.daemon-state.json
+.daemon-session.json

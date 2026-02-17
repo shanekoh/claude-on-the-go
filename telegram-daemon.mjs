@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,17 +33,61 @@ if (!BOT_TOKEN) {
   process.exit(1);
 }
 
-// ─── State ───────────────────────────────────────────────
+// ─── Persistent state ────────────────────────────────────
+const STATE_FILE = join(__dirname, ".daemon-state.json");
+const DAEMON_SESSION_FILE = join(__dirname, ".daemon-session.json");
+
+function loadPersistedState() {
+  try {
+    if (existsSync(STATE_FILE)) {
+      return JSON.parse(readFileSync(STATE_FILE, "utf-8"));
+    }
+  } catch (err) {
+    console.error("Failed to load .daemon-state.json:", err.message);
+  }
+  return {};
+}
+
+const persisted = loadPersistedState();
+
 const state = {
-  updateOffset: 0,
-  currentSessionId: null,
-  currentCwd: process.cwd(),
+  updateOffset: persisted.updateOffset || 0,
+  currentSessionId: persisted.currentSessionId || null,
+  currentCwd: persisted.currentCwd || process.cwd(),
   isProcessing: false,
   messageQueue: [],
-  messageCount: 0,
+  messageCount: persisted.messageCount || 0,
   startTime: Date.now(),
   shuttingDown: false,
 };
+
+function saveState() {
+  try {
+    writeFileSync(
+      STATE_FILE,
+      JSON.stringify({
+        updateOffset: state.updateOffset,
+        currentSessionId: state.currentSessionId,
+        currentCwd: state.currentCwd,
+        messageCount: state.messageCount,
+        savedAt: new Date().toISOString(),
+      }) + "\n"
+    );
+  } catch (err) {
+    console.error("Failed to save .daemon-state.json:", err.message);
+  }
+}
+
+function writeDaemonSession(sessionId) {
+  try {
+    writeFileSync(
+      DAEMON_SESSION_FILE,
+      JSON.stringify({ sessionId, timestamp: new Date().toISOString() }) + "\n"
+    );
+  } catch (err) {
+    console.error("Failed to write .daemon-session.json:", err.message);
+  }
+}
 
 // ─── Telegram API helpers ────────────────────────────────
 
@@ -139,27 +183,27 @@ async function sendChunked(chatId, text) {
 
 // ─── Run Claude ──────────────────────────────────────────
 
-function bashEscape(s) {
-  return "'" + s.replace(/'/g, "'\\''") + "'";
-}
-
 function runClaude(prompt, sessionId, cwd) {
   return new Promise((resolve) => {
-    // Build a properly quoted bash command string
-    const parts = ["claude", "-p", bashEscape(prompt), "--output-format", "json"];
-    if (sessionId) parts.push("--resume", bashEscape(sessionId));
-    parts.push("--dangerously-skip-permissions");
-    const cmd = parts.join(" ");
+    // Use stdin pipe (-p -) to pass prompts, avoiding Windows arg mangling
+    const args = ["-p", "-", "--output-format", "json"];
+    if (sessionId) args.push("--resume", sessionId);
+    args.push("--dangerously-skip-permissions");
 
     const childEnv = { ...process.env };
     delete childEnv.CLAUDECODE;
     delete childEnv.CLAUDE_CODE_SESSION;
 
+    const cmd = ["claude", ...args].join(" ");
     const proc = spawn("bash", ["-c", cmd], {
       cwd,
       env: childEnv,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
     });
+
+    // Write prompt to stdin then close it
+    proc.stdin.write(prompt);
+    proc.stdin.end();
 
     let stdout = "";
     let stderr = "";
@@ -222,6 +266,7 @@ async function handleCommand(chatId, body) {
 
   if (lower === "/new") {
     state.currentSessionId = null;
+    saveState();
     await sendMessage(chatId, "Session cleared. Next message starts a fresh conversation.");
     return true;
   }
@@ -254,6 +299,7 @@ async function handleCommand(chatId, body) {
 
     if (existsSync(resolved)) {
       state.currentCwd = resolved;
+      saveState();
       await sendMessage(chatId, `CWD changed to: ${resolved}`);
     } else {
       await sendMessage(chatId, `Path not found: ${resolved}`);
@@ -268,7 +314,29 @@ async function handleCommand(chatId, body) {
       return true;
     }
     state.currentSessionId = id;
+    saveState();
     await sendMessage(chatId, `Session set to: ${id}`);
+    return true;
+  }
+
+  if (lower === "/handoff") {
+    if (!state.currentSessionId) {
+      await sendMessage(chatId, "No active session to hand off.");
+      return true;
+    }
+    const id = state.currentSessionId;
+    writeDaemonSession(id);
+    await sendMessage(
+      chatId,
+      [
+        `Session ID: ${id}`,
+        "",
+        "Resume on CLI:",
+        `claude --resume ${id}`,
+      ].join("\n")
+    );
+    state.currentSessionId = null;
+    saveState();
     return true;
   }
 
@@ -286,6 +354,7 @@ async function handleCommand(chatId, body) {
       "/status - Show daemon status",
       "/cd <path> - Change working directory",
       "/resume <id> - Resume a session",
+      "/handoff - Hand session to CLI",
       "/stop - Shut down daemon",
       "/help - Show this help",
       "",
@@ -313,6 +382,8 @@ async function processMessage(chatId, body) {
 
   if (!result.error && result.sessionId) {
     state.currentSessionId = result.sessionId;
+    writeDaemonSession(result.sessionId);
+    saveState();
   }
 
   await sendChunked(chatId, result.text);
@@ -388,6 +459,9 @@ async function pollLoop() {
           drainQueue();
         }
       }
+
+      // Persist update offset so restarts don't reprocess old messages
+      if (updates.length > 0) saveState();
     } catch (err) {
       if (!state.shuttingDown) {
         console.error(`[${new Date().toISOString()}] Poll error:`, err.message);
@@ -422,30 +496,34 @@ async function initialize() {
   // Small delay to let Telegram release the old connection
   await new Promise((r) => setTimeout(r, 2000));
 
-  // Flush pending updates
-  try {
-    const pending = await telegramApi("getUpdates", { offset: -1, timeout: 0 });
-    if (pending.length > 0) {
-      state.updateOffset = pending[pending.length - 1].update_id + 1;
-      console.log(`Skipped ${pending.length} old update(s)`);
+  // Flush pending updates (skip if we have a persisted offset)
+  if (persisted.updateOffset) {
+    console.log(`Restored state: offset=${state.updateOffset}, session=${state.currentSessionId || "(none)"}, cwd=${state.currentCwd}`);
+  } else {
+    try {
+      const pending = await telegramApi("getUpdates", { offset: -1, timeout: 0 });
+      if (pending.length > 0) {
+        state.updateOffset = pending[pending.length - 1].update_id + 1;
+        console.log(`Skipped ${pending.length} old update(s)`);
+      }
+    } catch (err) {
+      console.error("Failed to flush updates:", err.message);
     }
-  } catch (err) {
-    console.error("Failed to flush updates:", err.message);
   }
 
   // Send startup message if we know the chat
   if (CHAT_ID) {
+    const startupLines = [
+      "Claude Daemon Online",
+      "",
+      `CWD: ${state.currentCwd}`,
+    ];
+    if (state.currentSessionId) {
+      startupLines.push(`Session: ${state.currentSessionId.slice(0, 12)}... (restored)`);
+    }
+    startupLines.push("Send any message to chat with Claude.", "Type /help for commands.");
     try {
-      await sendMessage(
-        CHAT_ID,
-        [
-          "Claude Daemon Online",
-          "",
-          `CWD: ${state.currentCwd}`,
-          "Send any message to chat with Claude.",
-          "Type /help for commands.",
-        ].join("\n")
-      );
+      await sendMessage(CHAT_ID, startupLines.join("\n"));
       console.log("Startup message sent");
     } catch (err) {
       console.error("Failed to send startup message:", err.message);
@@ -464,6 +542,7 @@ function shutdown() {
   if (state.shuttingDown) return;
   state.shuttingDown = true;
   console.log("\nShutting down...");
+  saveState();
 
   if (CHAT_ID) {
     sendMessage(CHAT_ID, "Claude Daemon Offline")
